@@ -153,6 +153,8 @@ function collectPosts(roots, account, into = new Map()) {
         code: o.code, pk: o.pk != null ? String(o.pk) : null, author, url: `https://www.threads.com/@${author}/post/${o.code}`,
         text, published_at: new Date(o.taken_at * 1000).toISOString(),
         likes: o.like_count ?? null, replies: t.direct_reply_count ?? null, reposts: t.repost_count ?? null, quotes: t.quote_count ?? null,
+        // Threads' own topic tag (one per post, picked by the author).
+        threads_tag: t.tag_header?.display_name || null,
         images: [...new Set(items.map(best).filter(Boolean))], has_video: videos.length > 0, videos,
         thread_length: t.self_thread_info?.self_thread_length || 1,
         stickers,
@@ -209,7 +211,7 @@ function markdown(post, captured_at, media, replies = [], parent = null) {
   // Threads' custom_like is not part of the text: the emoji, or the downloaded GIF's path.
   const like = media.find((m) => m.kind === 'like' && !m.error);
   const custom_like = post.custom_like?.emoji || like?.file || undefined;
-  const fields = { title, url: post.url, author: post.author, source_type: 'threads', site: 'threads.com', published_at: post.published_at, captured_at, likes: post.likes, replies: post.replies, reposts: post.reposts, quotes: post.quotes, has_video: post.has_video, reply_to, custom_like };
+  const fields = { title, url: post.url, author: post.author, source_type: 'threads', site: 'threads.com', published_at: post.published_at, captured_at, likes: post.likes, replies: post.replies, reposts: post.reposts, quotes: post.quotes, threads_tag: post.threads_tag || undefined, has_video: post.has_video, reply_to, custom_like };
   // Each [inline_sticker] marker becomes its downloaded sticker, in order.
   const stickers = media.filter((m) => m.kind === 'sticker');
   let n = 0;
