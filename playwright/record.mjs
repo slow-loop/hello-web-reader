@@ -221,7 +221,9 @@ async function main() {
 
   if (args.clean) {
     await page.evaluate(() => {
-      const ad = /(^|[-_ ])(ad|ads|adv|advert|advertisement|sponsor|sponsored|taboola|trc|outbrain|dfp|gpt|popup|popupbanner)([-_ 0-9]|$)/i;
+      // no "popup": a real popup floats (fixed, hidden below); the word is also in lightbox photo boxes (LTN's lead photo sits
+      // in .image-popup-vertical-fit: hidden, its caption ran one character a line; hello-video 2026-12-03)
+      const ad = /(^|[-_ ])(ad|ads|adv|advert|advertisement|sponsor|sponsored|taboola|trc|outbrain|dfp|gpt)([-_ 0-9]|$)/i;
       // camel-case ad slots (ETtoday's adM02, adJS03): "ad" then a capital or a digit, case kept
       const adCamel = /(^|\s)ad[A-Z0-9]/;
       // a picture served from an ad or banner folder (…/banners/122995-1.png) is an ad whatever its box is called
@@ -371,6 +373,19 @@ async function main() {
     const { writeFile } = await import("node:fs/promises");
     // written even when empty: an older one's boxes belong to an older shot, and older cuts import the file
     if (args.marks.length) await writeFile(args.shot + ".marks.json", JSON.stringify(marks, null, 0));
+    // a picture of the story that --clean hid (a box with an ad-like name round it): said, so the shot is looked at
+    if (args.clean) {
+      const hid = await page.evaluate(() => [...document.images].filter((i) => {
+        const src = i.getAttribute("data-src") || i.currentSrc || i.src || "";
+        if (!/^https?:/.test(src) || /spacer|pixel|impression|\/(banners?|ads?|adv|adserver)\//i.test(src)) return false;
+        // the site's own photos only (an ad network's pictures are meant to go), big enough to be one
+        const site = location.hostname.split(".").slice(1).join(".");
+        if (!new URL(src, location.href).hostname.endsWith(site) || (i.naturalWidth < 300 && !i.getAttribute("data-src"))) return false;
+        const box = i.closest('[style*="display: none"]');
+        return box && box.style.getPropertyPriority("display") === "important" && box.closest("article, main, [itemprop=articleBody], [class*=article], [class*=content]");
+      }).map((i) => i.getAttribute("data-src") || i.currentSrc || i.src));
+      if (hid.length) console.log(`WARNING: --clean hid ${hid.length} picture(s) in the story; look at the shot (or run without --clean):\n  ${hid.slice(0, 5).join("\n  ")}`);
+    }
     const missing = args.marks.filter((q) => !marks[q]);
     console.log(`${args.shot} (${w * d} px wide)${args.marks.length ? `, marks ${Object.keys(marks).length}/${args.marks.length}` : ""}${missing.length ? `; not on the page: ${missing.join(" | ")}` : ""}`);
     await browser.close();
