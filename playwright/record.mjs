@@ -386,6 +386,16 @@ async function main() {
       }).map((i) => i.getAttribute("data-src") || i.currentSrc || i.src));
       if (hid.length) console.log(`WARNING: --clean hid ${hid.length} picture(s) in the story; look at the shot (or run without --clean):\n  ${hid.slice(0, 5).join("\n  ")}`);
     }
+    // a picture in the shot that never loaded (a lazy image still on its placeholder, a broken address): a grey box
+    // in the still (hello-video 2026-12-06: 14 and 16 had pages with their photos missing); said, so the shot is looked at
+    const blank = await page.evaluate((h) => [...document.images].filter((i) => {
+      const r = i.getBoundingClientRect(), top = r.top + window.scrollY;
+      if (r.width < 150 || r.height < 100 || top > h || top + r.height < 0) return false;
+      const st = getComputedStyle(i);
+      if (st.display === "none" || st.visibility === "hidden" || +st.opacity === 0) return false;
+      return !i.complete || i.naturalWidth === 0 || /^data:/.test(i.currentSrc || i.src || "");
+    }).map((i) => i.getAttribute("data-src") || i.currentSrc || i.src || "(no address)"), height);
+    if (blank.length) console.log(`WARNING: ${blank.length} picture(s) in the shot did not load; look at the shot and shoot again (--wait=6000):\n  ${blank.slice(0, 5).join("\n  ").slice(0, 600)}`);
     const missing = args.marks.filter((q) => !marks[q]);
     console.log(`${args.shot} (${w * d} px wide)${args.marks.length ? `, marks ${Object.keys(marks).length}/${args.marks.length}` : ""}${missing.length ? `; not on the page: ${missing.join(" | ")}` : ""}`);
     await browser.close();
