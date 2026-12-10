@@ -9,17 +9,24 @@
  * node scripts/opencli_threads.js @wbfw_gw https://www.threads.com/@3laziaga44 --limit 10
  * node scripts/opencli_threads.js --search 排名表 --search 分級表 --limit 30
  * node scripts/opencli_threads.js --home --limit 30
+ * node scripts/opencli_threads.js --home --limit 30 --save-hot 100
+ * node scripts/opencli_threads.js --saved
  * node scripts/opencli_threads.js https://www.threads.com/@wbfw_gw/post/DfeEi-skx0X --video
  *
  * Profile  <out>/<handle>/index.json + <out>/<handle>/<code>/post.md   newest --limit posts by that account
  *          <out>/<handle>/profile.json + avatar.jpg                    name, bio, followers, links, avatar
  * Search   <out>/_index/search-<query>-<stamp>.json                   every post read, any author; nothing downloaded
  * Home     <out>/_index/home-<stamp>.json                             same, from the logged-in "For you" feed
+ * Saved    <out>/_index/saved-<stamp>.json + <out>/<author>/<code>/post.md   the logged-in account's saved posts (first page), all saved
  * Post     <out>/<author>/<code>/post.md + assets/                    the post, its media, the --limit most-liked of 3× --limit replies read, and the author's own
  *          <out>/<author>/<code>/comments.json + comments/             those replies as data (author, likes, text, reply_to) and their images
- * Search and home only index (text, counts, media URLs). Pick from the index, then pass the chosen
- * post URLs to save them: images are downloaded right away (Meta's CDN URLs expire); videos only
- * with --video, otherwise the cover image stands in.
+ * Search and home only index (text, counts, media URLs), unless --save-hot <n>: then every post with
+ * ≥ n likes that is not a reply is also saved as post.md + images, straight from the list (no post
+ * page: no comments, a self-thread keeps only its first part and says so in thread_unjoined).
+ * Or pick from the index and pass the chosen post URLs: images are downloaded right away (Meta's
+ * CDN URLs expire); videos only with --video, otherwise the cover image stands in.
+ * A post.md that already exists is never rewritten from a list page or profile: only its numbers.
+ * Feeds print the index path, then a line `SUMMARY {json}` with the counts.
  * Default <out> is output/threads. First batch comes from the page's embedded JSON; each next page
  * is the same GraphQL query the page sends when you scroll, sent through the page's own Relay
  * network with the cursor, 3–6 s apart. No scrolling, so the tab can stay hidden, covered or on
@@ -205,13 +212,14 @@ async function download(url, dest, kind = 'image') {
 }
 
 // parent: the post this one replies to, when it is on the page (else only post.reply_to is known).
-function markdown(post, captured_at, media, replies = [], parent = null) {
+// extra: { saved, thread_unjoined } from a list page.
+function markdown(post, captured_at, media, replies = [], parent = null, extra = {}) {
   const title = post.text.split('\n').find((line) => line.trim())?.slice(0, 100) || post.code;
   const reply_to = post.reply_to ? (parent?.url || `@${post.reply_to.author}`) : undefined;
   // Threads' custom_like is not part of the text: the emoji, or the downloaded GIF's path.
   const like = media.find((m) => m.kind === 'like' && !m.error);
   const custom_like = post.custom_like?.emoji || like?.file || undefined;
-  const fields = { title, url: post.url, author: post.author, source_type: 'threads', site: 'threads.com', published_at: post.published_at, captured_at, likes: post.likes, replies: post.replies, reposts: post.reposts, quotes: post.quotes, threads_tag: post.threads_tag || undefined, has_video: post.has_video, reply_to, custom_like };
+  const fields = { title, url: post.url, author: post.author, source_type: 'threads', site: 'threads.com', published_at: post.published_at, captured_at, likes: post.likes, replies: post.replies, reposts: post.reposts, quotes: post.quotes, threads_tag: post.threads_tag || undefined, has_video: post.has_video, reply_to, custom_like, saved: extra.saved || undefined, thread_unjoined: extra.thread_unjoined || undefined };
   // Each [inline_sticker] marker becomes its downloaded sticker, in order.
   const stickers = media.filter((m) => m.kind === 'sticker');
   let n = 0;
@@ -247,9 +255,32 @@ async function saveMedia(dir, post, withVideo) {
     try {
       if (!fs.existsSync(path.join(dir, task.file))) { await download(task.url, path.join(dir, task.file), task.kind === 'video' ? 'video' : 'image'); await sleep(randomMs(0.5, 1.5)); }
       media.push(task);
-    } catch (error) { if (/停止批次/.test(error.message)) throw error; media.push({ ...task, error: error.message }); }
+    } catch (error) {
+      log(`媒體下載失敗 ${path.basename(dir)}/${task.file}：${error.message}`);
+      if (/停止批次/.test(error.message)) throw error;
+      media.push({ ...task, error: error.message });
+    }
   }
   return media;
+}
+
+// A post seen on a list page or profile: write it once; later visits only refresh the numbers, so a
+// richer post.md (joined thread, replies) from its own page is never replaced. Returns 'new' | 'existing'.
+async function savePost(dir, post, captured_at, withVideo, extra = {}) {
+  const file = path.join(dir, 'post.md');
+  if (fs.existsSync(file)) {
+    let md = fs.readFileSync(file, 'utf8');
+    const set = (k, v) => { if (v != null) md = md.replace(new RegExp(`^${k}: .*$`, 'm'), `${k}: ${JSON.stringify(v)}`); };
+    for (const k of ['likes', 'replies', 'reposts', 'quotes']) set(k, post[k]);
+    set('captured_at', captured_at);
+    if (extra.saved && !/^saved: /m.test(md)) md = md.replace(/^(captured_at: .*)$/m, '$1\nsaved: true');
+    fs.writeFileSync(file, md);
+    return 'existing';
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  const unjoined = post.thread_length > 1 ? post.thread_length : undefined;
+  fs.writeFileSync(file, markdown(post, captured_at, await saveMedia(dir, post, withVideo), [], null, { ...extra, thread_unjoined: unjoined }));
+  return 'new';
 }
 
 // Comment images and GIF stickers go to comments/<code>-<n>.<ext> (the CDN URLs expire). Returns code -> files.
@@ -325,28 +356,57 @@ async function captureProfile(page, { account, url }, limit, out, withVideo) {
   const all = [...posts.values()].sort((a, b) => b.published_at.localeCompare(a.published_at));
   const base = path.join(out, account);
   writeJson(path.join(base, 'index.json'), { account, source: url, captured_at, stop_reason: reason, posts: all });
-  for (const post of all.slice(0, limit)) {
-    const dir = path.join(base, post.code);
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'post.md'), markdown(post, captured_at, await saveMedia(dir, post, withVideo)));
-  }
+  for (const post of all.slice(0, limit)) await savePost(path.join(base, post.code), post, captured_at, withVideo);
   log(`@${account}：讀到 ${all.length} 篇，存 ${Math.min(limit, all.length)} 篇，停止原因 ${reason} → ${base}`);
   console.log(base);
 }
 
-// Search and home: every author, page order kept, index only.
-async function captureFeed(page, { name, url, query }, limit, out) {
-  const kind = query === undefined ? 'home' : 'search';
+// The saved page's own connection: does it have more than the embedded first page?
+const SAVED_MORE = `() => {
+  let more = null;
+  const walk = (o) => {
+    if (!o || typeof o !== 'object' || more !== null) return;
+    if (o.saved_media?.page_info) { more = !!o.saved_media.page_info.has_next_page; return; }
+    for (const v of Object.values(o)) walk(v);
+  };
+  for (const s of document.querySelectorAll('script[type="application/json"][data-sjs]')) { try { walk(JSON.parse(s.textContent)); } catch {} }
+  return more;
+}`;
+
+// Search, home and saved: every author, page order kept. Index always; with saveHot (or saved) the
+// posts themselves too. Saved reads only the first page (unsaving keeps it short).
+async function captureFeed(page, { name, url, query }, limit, out, withVideo, saveHot) {
+  const kind = name === 'saved' ? 'saved' : query === undefined ? 'home' : 'search';
   const posts = collectPosts(await open(page, url), null);
   log(`${name} 首批 ${posts.size} 篇`);
-  if (!posts.size) throw new Error('頁面沒有貼文資料（未登入或沒有結果）');
-  const reason = posts.size >= limit ? 'limit' : await loadMore(page, kind, null, posts, limit);
+  let reason, more = false;
+  if (kind === 'saved') {
+    more = (await page.evaluate(SAVED_MORE)) === true;
+    reason = more ? 'first-page' : 'end';
+    if (more) log('收藏不只一頁：這次只讀第一頁');
+  } else {
+    if (!posts.size) throw new Error('頁面沒有貼文資料（未登入或沒有結果）');
+    reason = posts.size >= limit ? 'limit' : await loadMore(page, kind, null, posts, limit);
+  }
   const captured_at = new Date().toISOString();
   const stamp = captured_at.slice(0, 16).replace(/[-:T]/g, '');
   const file = path.join(out, '_index', `${name.replace(/[\\/:*?"<>|\s]+/g, '_')}-${stamp}.json`);
-  writeJson(file, { kind, query, source: url, captured_at, stop_reason: reason, posts: [...posts.values()] });
+  const all = [...posts.values()];
+  writeJson(file, { kind, query, source: url, captured_at, stop_reason: reason, posts: all });
   log(`${name}：讀到 ${posts.size} 篇，停止原因 ${reason} → ${file}`);
+  const sum = { kind, query, index: file, read: all.length, hot: 0, new: 0, existing: 0, unjoined: 0, replies: 0, more };
+  if (kind === 'saved' || saveHot != null) {
+    for (const post of all) {
+      if (kind !== 'saved' && (post.likes ?? 0) < saveHot) continue;
+      if (post.reply_to) { sum.replies += 1; continue; }
+      sum.hot += 1;
+      sum[await savePost(path.join(out, post.author.toLowerCase(), post.code), post, captured_at, withVideo, { saved: kind === 'saved' })] += 1;
+      if (post.thread_length > 1) sum.unjoined += 1;
+    }
+    log(`${name}：存 ${sum.hot} 篇（新 ${sum.new}、已有 ${sum.existing}，串文未接 ${sum.unjoined}），回覆略過 ${sum.replies}`);
+  }
   console.log(file);
+  console.log(`SUMMARY ${JSON.stringify(sum)}`);
 }
 
 // A self-thread's later parts load after the page does, before the hook is in. The page links each
@@ -422,14 +482,18 @@ async function main() {
   const { values, positionals } = parseArgs({ options: {
     limit: { type: 'string', default: '10' }, out: { type: 'string' }, help: { type: 'boolean' },
     search: { type: 'string', multiple: true, default: [] }, home: { type: 'boolean' }, video: { type: 'boolean' },
+    saved: { type: 'boolean' }, 'save-hot': { type: 'string' },
   }, allowPositionals: true });
-  if (values.help || (!positionals.length && !values.search.length && !values.home)) { console.log(fs.readFileSync(__filename, 'utf8').split(' */')[0].replace(/^.*\/\*\*\n/s, '').replace(/^ \* ?/gm, '')); return; }
+  if (values.help || (!positionals.length && !values.search.length && !values.home && !values.saved)) { console.log(fs.readFileSync(__filename, 'utf8').split(' */')[0].replace(/^.*\/\*\*\n/s, '').replace(/^ \* ?/gm, '')); return; }
   const limit = Number(values.limit);
   if (!Number.isInteger(limit) || limit < 1 || limit > 30) throw new Error('--limit 必須介於 1–30');
+  const saveHot = values['save-hot'] === undefined ? undefined : Number(values['save-hot']);
+  if (saveHot !== undefined && !(Number.isInteger(saveHot) && saveHot >= 0)) throw new Error('--save-hot 必須是 ≥0 的整數');
   const targets = [
     ...new Map(positionals.map(normalizeTarget).map((t) => [t.url, t])).values(),
     ...values.search.map((q) => ({ kind: 'feed', name: `search-${q.trim()}`, query: q.trim(), url: `https://www.threads.com/search?q=${encodeURIComponent(q.trim())}&serp_type=default` })),
     ...(values.home ? [{ kind: 'feed', name: 'home', url: 'https://www.threads.com/' }] : []),
+    ...(values.saved ? [{ kind: 'feed', name: 'saved', url: 'https://www.threads.com/saved' }] : []),
   ];
   const out = path.resolve(values.out || path.join(__dirname, '..', 'output', 'threads'));
   const { BrowserBridge } = await import(pathToFileURL(path.join(OPENCLI_DIR, 'dist/src/browser/bridge.js')).href);
@@ -439,7 +503,7 @@ async function main() {
   const run = { profile: captureProfile, feed: captureFeed, post: capturePost };
   for (const target of targets) {
     await pace.before();
-    try { await run[target.kind](page, target, limit, out, values.video); } finally { pace.after(); }
+    try { await run[target.kind](page, target, limit, out, values.video, saveHot); } finally { pace.after(); }
   }
 }
 
