@@ -134,7 +134,9 @@ async function main() {
     if (!process.argv.some((a) => a.startsWith("--dpr="))) args.dpr = 2;
   }
   const videoDir = await mkdtemp(path.join(tmpdir(), "scroll-capture-"));
-  const browser = await chromium.launch({ headless: args.headless });
+  // Playwright's own browser when installed, else the system Chrome (no download needed)
+  const browser = await chromium.launch({ headless: args.headless })
+    .catch(() => chromium.launch({ headless: args.headless, channel: "chrome" }));
   const context = await browser.newContext({
     // a still is shot from a phone-high window and clipped to --height; a recording is the window itself
     viewport: { width: args.width, height: args.shot ? (args.phone ? 932 : 900) : args.height },
