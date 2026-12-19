@@ -12,6 +12,7 @@
  * node scripts/opencli_threads.js --home --limit 30 --save-hot 100
  * node scripts/opencli_threads.js --saved
  * node scripts/opencli_threads.js https://www.threads.com/@wbfw_gw/post/DfeEi-skx0X --video
+ * node scripts/opencli_threads.js https://www.threads.com/@wbfw_gw/post/DfeEi-skx0X --shot page/x.png --mark "要劃線的那句"
  *
  * Profile  <out>/<handle>/index.json + <out>/<handle>/<code>/post.md   newest --limit posts by that account
  *          <out>/<handle>/profile.json + avatar.jpg                    name, bio, followers, links, avatar
@@ -20,6 +21,9 @@
  * Saved    <out>/_index/saved-<stamp>.json + <out>/<author>/<code>/post.md   the logged-in account's saved posts (first page), all saved
  * Post     <out>/<author>/<code>/post.md + assets/                    the post, its media, the --limit most-liked of 3× --limit replies read, and the author's own
  *          <out>/<author>/<code>/comments.json + comments/             those replies as data (author, likes, text, reply_to) and their images
+ * Shot     <png> (2560 wide, the post from the top; one post URL only) + <png>.marks.json, each --mark's line boxes in png px,
+ *          same as record.mjs --shot. The side columns and the reply box (the account's own picture) are hidden.
+ *          Nothing else is saved; run again without --shot for post.md.
  * Search and home only index (text, counts, media URLs), unless --save-hot <n>: then every post with
  * ≥ n likes that is not a reply is also saved as post.md + images, straight from the list (no post
  * page: no comments, a self-thread keeps only its first part and says so in thread_unjoined).
@@ -466,6 +470,84 @@ async function capturePost(page, { author, code, url }, limit, out, withVideo) {
   console.log(dir);
 }
 
+// The post page as a still, from the logged-in Chrome (logged out, Threads covers it with a sign-up box).
+const SHOT_PREPARE = `() => {
+  const column = document.querySelector('[role=region][aria-label="Column body"]') || document.querySelector('[data-pressable-container="true"]')?.closest('[role=region]');
+  if (!column) return false;
+  // everything beside the post's column: the menu, the author card, follow suggestions
+  for (let e = column; e.parentElement && e !== document.body; e = e.parentElement) {
+    for (const other of e.parentElement.children) {
+      if (other === e || other.contains(column)) continue;
+      const a = other.getBoundingClientRect(), b = column.getBoundingClientRect();
+      if (a.right <= b.left + 1 || a.left >= b.right - 1) other.style.setProperty('visibility', 'hidden', 'important');
+    }
+  }
+  for (const box of column.querySelectorAll('[role=textbox], [contenteditable=true]')) {
+    let row = box;
+    while (row.parentElement && row.parentElement !== column && row.parentElement.getBoundingClientRect().height < 90) row = row.parentElement;
+    row.style.setProperty('display', 'none', 'important');
+  }
+  window.scrollTo(0, 0);
+  return true;
+}`;
+const SHOT_MEASURE = (marks) => `() => {
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let text = ''; const where = [];
+  for (let n; (n = walker.nextNode());) for (let o = 0; o < n.data.length; o++) if (n.data[o].trim()) { text += n.data[o]; where.push([n, o]); }
+  const marks = {};
+  for (const q0 of ${JSON.stringify(marks)}) {
+    const q = [...q0].filter((c) => c.trim()).join('');
+    for (let k = text.indexOf(q); q && k >= 0; k = text.indexOf(q, k + 1)) {
+      const range = document.createRange(), end = where[k + q.length - 1];
+      range.setStart(...where[k]); range.setEnd(end[0], end[1] + 1);
+      const lines = [];
+      for (const c of range.getClientRects()) {
+        if (c.width <= 1 || c.height <= 1) continue;
+        const l = lines.find((l) => Math.abs(l.y - c.top) < c.height / 2);
+        if (l) { l.x = Math.min(l.x, c.left); l.x2 = Math.max(l.x2, c.right); l.b = Math.max(l.b, c.bottom); }
+        else lines.push({ x: c.left, y: c.top, x2: c.right, b: c.bottom });
+      }
+      if (!lines.length) continue;
+      marks[q0] = lines.map((l) => [l.x, l.y + scrollY, l.x2 - l.x, l.b - l.y]);
+      break;
+    }
+  }
+  const reply = [...document.querySelectorAll('[role=textbox]')].some((e) => e.getBoundingClientRect().height > 0);
+  return { marks, reply, wall: document.body.innerText.includes('Say more with Threads') };
+}`;
+async function shootPost(page, { url, code }, png, marks) {
+  const DPR = 2, WIDTH = 1280, HEIGHT = 1600, PAD = 4;
+  if (!collectPosts(await open(page, url), null).has(code)) throw new Error('頁面沒有這則貼文（已刪除、私人帳號或未登入）');
+  // The window is made as tall as the shot before anything is hidden or measured: a shot taller than the window makes
+  // Threads lay the page out again, which brings the hidden parts back and moves the text off its marks.
+  const size = (height) => page.cdp('Emulation.setDeviceMetricsOverride', { width: WIDTH, height, deviceScaleFactor: DPR, mobile: false });
+  const prepare = async () => {
+    await sleep(2000);
+    if (!(await page.evaluate(SHOT_PREPARE))) throw new Error('找不到貼文那一欄，Threads 版面可能改了');
+    await sleep(500);
+    return page.evaluate(SHOT_MEASURE(marks));
+  };
+  await size(HEIGHT);
+  try {
+    let m = await prepare();
+    if (m.wall) throw new Error('被登入牆蓋住，請在該 Chrome 登入 Threads 後重跑');
+    const lowest = Math.max(0, ...Object.values(m.marks).flat().map(([, y, , h]) => y + h));
+    const height = Math.max(HEIGHT, Math.ceil(lowest + 600));
+    await size(height);
+    m = await prepare();
+    if (m.reply) throw new Error('回覆框藏不掉，會拍到自己的頭像，Threads 版面可能改了');
+    const shot = await page.cdp('Page.captureScreenshot', { format: 'png' });
+    const after = await page.evaluate(SHOT_MEASURE(marks));
+    if (JSON.stringify(after) !== JSON.stringify(m)) throw new Error('拍的時候頁面動了，劃線位置不準，請重跑');
+    fs.mkdirSync(path.dirname(png), { recursive: true });
+    fs.writeFileSync(png, Buffer.from(shot.data, 'base64'));
+    if (marks.length) fs.writeFileSync(`${png}.marks.json`, JSON.stringify(Object.fromEntries(Object.entries(m.marks).map(([q, ls]) => [q, ls.map(([x, y, w, h]) =>
+      [Math.round(x * DPR - PAD), Math.round(y * DPR - PAD), Math.round(w * DPR + 2 * PAD), Math.round(h * DPR + 2 * PAD)])]))));
+    const missing = marks.filter((q) => !m.marks[q]);
+    log(`${png} (${WIDTH * DPR} px wide), marks ${marks.length - missing.length}/${marks.length}${missing.length ? `; not on the page: ${missing.join(' | ')}` : ''}`);
+  } finally { await page.cdp('Emulation.clearDeviceMetricsOverride', {}); }
+}
+
 function pacer(base) {
   const file = path.join(base, '.pacing.json');
   const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { next_at: 0 };
@@ -483,6 +565,7 @@ async function main() {
     limit: { type: 'string', default: '10' }, out: { type: 'string' }, help: { type: 'boolean' },
     search: { type: 'string', multiple: true, default: [] }, home: { type: 'boolean' }, video: { type: 'boolean' },
     saved: { type: 'boolean' }, 'save-hot': { type: 'string' },
+    shot: { type: 'string' }, mark: { type: 'string', multiple: true, default: [] },
   }, allowPositionals: true });
   if (values.help || (!positionals.length && !values.search.length && !values.home && !values.saved)) { console.log(fs.readFileSync(__filename, 'utf8').split(' */')[0].replace(/^.*\/\*\*\n/s, '').replace(/^ \* ?/gm, '')); return; }
   const limit = Number(values.limit);
@@ -495,6 +578,8 @@ async function main() {
     ...(values.home ? [{ kind: 'feed', name: 'home', url: 'https://www.threads.com/' }] : []),
     ...(values.saved ? [{ kind: 'feed', name: 'saved', url: 'https://www.threads.com/saved' }] : []),
   ];
+  if (values.shot && (targets.length !== 1 || targets[0].kind !== 'post')) throw new Error('--shot 一次只拍一個貼文網址');
+  if (values.mark.length && !values.shot) throw new Error('--mark 要跟 --shot 一起用');
   const out = path.resolve(values.out || path.join(__dirname, '..', 'output', 'threads'));
   const { BrowserBridge } = await import(pathToFileURL(path.join(OPENCLI_DIR, 'dist/src/browser/bridge.js')).href);
   const page = await new BrowserBridge().connect({ session: SESSION, surface: 'adapter', siteSession: 'persistent', windowMode: process.env.OPENCLI_WINDOW || 'background', idleTimeout: 86400 });
@@ -503,7 +588,7 @@ async function main() {
   const run = { profile: captureProfile, feed: captureFeed, post: capturePost };
   for (const target of targets) {
     await pace.before();
-    try { await run[target.kind](page, target, limit, out, values.video, saveHot); } finally { pace.after(); }
+    try { await (values.shot ? shootPost(page, target, path.resolve(values.shot), values.mark) : run[target.kind](page, target, limit, out, values.video, saveHot)); } finally { pace.after(); }
   }
 }
 
